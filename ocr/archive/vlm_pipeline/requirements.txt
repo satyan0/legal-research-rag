@@ -1,0 +1,21 @@
+# vlm_pipeline — Phase 0/1 deps
+#
+# Phase 1 (rasterize) needs only pymupdf + pillow (already in the repo stack).
+# The VLM backends are optional and lazy-imported — install only the one you use.
+
+# --- always required (Phase 1) ---
+pymupdf>=1.24
+pillow>=10
+
+# --- VLM backend: qwen-local (default) ---
+# Heavy; needs a GPU for the 7B model. Uncomment to install.
+# torch
+# transformers>=4.49        # Qwen2.5-VL support
+# accelerate
+# qwen-vl-utils
+
+# --- VLM backend: openai (hosted API VLM, or local vLLM/Ollama over OpenAI wire) ---
+# openai>=1.0
+
+# --- optional rasterizer backend (needs poppler system binaries) ---
+# pdf2image
