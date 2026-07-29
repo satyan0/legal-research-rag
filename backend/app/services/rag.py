@@ -276,6 +276,27 @@ def _filter_for_context(
     return kept
 
 
+def _norm(s: str) -> str:
+    """Lowercase + collapse whitespace, so PDF line-wraps don't defeat matching."""
+    return " ".join(s.lower().split())
+
+
+def _quote_supported(quote: str, source_text: str, min_len: int = 12) -> bool:
+    """True if `quote` is a substantive verbatim span of `source_text`.
+
+    Short quotes are accepted (too little signal to reject); longer quotes must
+    appear as a normalized substring of the cited excerpt.
+    """
+    q = _norm(quote)
+    if len(q) < min_len:
+        return True
+    return q in _norm(source_text)
+
+
+assert _quote_supported("causes death by\ndoing an act", "100. Whoever CAUSES death by doing an act…")
+assert not _quote_supported("imprisonment for life for treason", "100. Whoever causes death by doing an act…")
+
+
 async def run_query(
     session: AsyncSession,
     question: str,
@@ -309,16 +330,21 @@ async def run_query(
         len(context), len(retrieved[: settings.rag_context_chunks]), settings.max_cosine_distance,
     )
 
+    # Each excerpt gets a short tag (S1, S2, …) the model cites instead of a
+    # UUID — LLMs echo tags reliably but transcribe UUIDs badly. We resolve the
+    # tag back to the real chunk in code, so the model never sees/types an id.
     context_blocks: list[dict[str, Any]] = [
         {
+            "tag": f"S{i + 1}",
             "id": str(c.id),
             "document_id": str(c.document_id),
             "page_start": c.page_start,
             "page_end": c.page_end,
             "text": c.text,
         }
-        for c, _, _ in context
+        for i, (c, _, _) in enumerate(context)
     ]
+    tag_map = {b["tag"]: b for b in context_blocks}
 
     logger.info(
         "run_query: calling LLM backend='%s' with %d context chunk(s)",
@@ -331,35 +357,31 @@ async def run_query(
     answer = str(raw.get("answer_markdown", "")).strip() or "Empty model response."
     citations_raw = raw.get("citations") or []
     citations: list[CitationItem] = []
+    warnings: list[str] = []
     for item in citations_raw:
         if not isinstance(item, dict):
             continue
-        cid = str(item.get("chunk_id", "")).strip()
-        if not cid:
+        tag = str(item.get("source", "")).strip()
+        blk = tag_map.get(tag)
+        if not blk:
+            # Reference error — the link is broken. This is the only kind of
+            # citation *warning*; it drops the citation.
+            warnings.append(f"Citation source {tag!r} is not a valid excerpt tag.")
             continue
+        quote = item.get("quote")
+        # Quote verification is a separate quality signal, not a link error: the
+        # reference is valid (correct chunk/page) even if the quote is loose.
+        # Deterministic — catches paraphrase/fabrication regardless of model.
+        verified = _quote_supported(str(quote), blk["text"]) if quote else None
         citations.append(
             CitationItem(
-                chunk_id=cid,
-                document_id=str(item.get("document_id", "")).strip() or "",
-                pages=str(item.get("pages", "")).strip(),
-                quote=item.get("quote"),
+                chunk_id=blk["id"],
+                document_id=blk["document_id"],
+                pages=f"{blk['page_start']}-{blk['page_end']}",
+                quote=quote,
+                quote_verified=verified,
             )
         )
-
-    allowed_ids = {str(c.id) for c, _, _ in context}
-    warnings: list[str] = []
-    for cit in citations:
-        if cit.chunk_id not in allowed_ids:
-            warnings.append(f"Citation chunk_id {cit.chunk_id} was not in the model context window.")
-
-    id_map = {str(c.id): c for c, _, _ in retrieved}
-    for cit in citations:
-        ch = id_map.get(cit.chunk_id)
-        if ch:
-            if not cit.document_id:
-                cit.document_id = str(ch.document_id)
-            if not cit.pages:
-                cit.pages = f"{ch.page_start}-{ch.page_end}"
 
     if warnings:
         for w in warnings:

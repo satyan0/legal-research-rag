@@ -78,14 +78,18 @@ async def _score_row(row: dict, settings, k: int, retrieval_only: bool) -> dict:
 
         if not retrieval_only:
             qr = await run_query(session, row["question"], settings, None)
-            n_cite = len(qr.citations)
-            n_bad = len(qr.citation_warnings)
+            n_kept = len(qr.citations)          # citations with a valid reference
+            n_ref_err = len(qr.citation_warnings)  # dropped: broken references
             cited_ids = [c.chunk_id for c in qr.citations]
-            out["citation_validity"] = (
-                max(0.0, (n_cite - n_bad) / n_cite) if n_cite else None
+            # (B) reference validity and quote-verified are separate signals
+            emitted = n_kept + n_ref_err
+            out["citation_validity"] = (n_kept / emitted) if emitted else None
+            verifiable = [c.quote_verified for c in qr.citations if c.quote_verified is not None]
+            out["quote_verified_rate"] = (
+                sum(verifiable) / len(verifiable) if verifiable else None
             )
             out["citation_section_accuracy"] = (
-                float(any(cid in relevant for cid in cited_ids)) if n_cite else None
+                float(any(cid in relevant for cid in cited_ids)) if n_kept else None
             )
             out["answer_markdown"] = qr.answer_markdown
             out["citations"] = cited_ids
@@ -98,7 +102,8 @@ def _mean(vals: list) -> float | None:
 
 
 def _aggregate(results: list[dict]) -> dict:
-    metrics = ["recall_at_k", "mrr", "citation_validity", "citation_section_accuracy"]
+    metrics = ["recall_at_k", "mrr", "citation_validity", "quote_verified_rate",
+               "citation_section_accuracy"]
     agg = {"n": len(results), "overall": {m: _mean([r.get(m) for r in results]) for m in metrics}}
     for dim in ("act", "question_type", "names_section"):
         buckets: dict = collections.defaultdict(list)

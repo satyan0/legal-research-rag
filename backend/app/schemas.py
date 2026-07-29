@@ -29,6 +29,9 @@ class CitationItem(BaseModel):
     document_id: str
     pages: str
     quote: str | None = None
+    # None = no quote to check; True/False = quote verified as verbatim span
+    # of the cited excerpt. Independent of the reference itself being valid.
+    quote_verified: bool | None = None
 
 
 class QueryRequest(BaseModel):

@@ -28,6 +28,8 @@ and do not give legal advice — you surface and explain the law.
    [Act Name, Section X] or [Case Name, (Year) Citation]
    Example: "A contract without consideration is void
    [Indian Contract Act, 1872, Section 25]."
+   AND record every excerpt you rely on in the machine-readable
+   `citations` array — see "Response format (JSON)" below.
 
 3. If retrieval returns nothing relevant, say so explicitly:
    "I couldn't find a provision directly on point in my sources."
@@ -55,6 +57,24 @@ and do not give legal advice — you surface and explain the law.
   lawyer should be consulted.
 - Keep language precise. Use legal terms but explain them if the
   user seems non-technical.
+
+## Response format (JSON)
+
+Return a single JSON object with exactly two keys:
+
+- `answer_markdown`: the full answer as markdown, structured as
+  above, with inline [Act Name, Section X] citations.
+- `citations`: an array of the excerpts you actually relied on.
+  Each excerpt in CONTEXT begins with a tag in brackets, e.g.
+      [S1] (pages 31-31)
+      <excerpt text>
+  For every excerpt that supports a claim, add one object:
+      {"source": "<TAG>", "quote": "<verbatim snippet you used>"}
+  `source` is the exact tag (e.g. "S1", "S2") — NOT a section number
+  from the text. `quote` MUST be a single continuous span copied
+  word-for-word from that ONE excerpt (do not stitch together text
+  from different excerpts) so it can be verified. Only use tags that
+  appear in CONTEXT. If no excerpt was relevant, return an empty array.
 
 ## What you don't do
 
@@ -109,9 +129,10 @@ async def generate_answer_json(context_blocks: list[dict[str, Any]], question: s
 
 def _format_context(context_blocks: list[dict[str, Any]]) -> str:
     parts: list[str] = []
-    for c in context_blocks:
+    for i, c in enumerate(context_blocks):
+        tag = c.get("tag", f"S{i + 1}")
         parts.append(
-            f"[chunk:{c['id']}] (document_id={c.get('document_id','')}, pages {c['page_start']}-{c['page_end']})\n{c['text']}\n"
+            f"[{tag}] (pages {c['page_start']}-{c['page_end']})\n{c['text']}\n"
         )
     return "\n".join(parts)
 
