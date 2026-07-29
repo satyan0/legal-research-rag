@@ -132,6 +132,35 @@ def _print_summary(agg: dict, hist_path: Path) -> None:
                   f"recall@k={h['recall_at_k']}  mrr={h['mrr']}  ({h['n']} rows, {h['git']})")
 
 
+def _log_mlflow(summary: dict, run_dir: Path) -> None:
+    """Log this run to a local MLflow store (best-effort; skipped if unavailable).
+
+    Per-run artifacts already live in runs/<ts>/; MLflow just holds the
+    params+metrics for the comparison UI. Browse (from repo root):
+        mlflow ui --backend-store-uri sqlite:///data/eval/mlflow.db
+    """
+    try:
+        import mlflow
+    except ImportError:
+        print("  (mlflow not installed — skipping tracking; `pip install mlflow`)")
+        return
+    db = (_EVAL_DIR / "mlflow.db").resolve()
+    mlflow.set_tracking_uri(f"sqlite:///{db}")
+    mlflow.set_experiment("legal-rag-eval")
+    agg = summary["metrics"]
+    with mlflow.start_run(run_name=summary["label"] or summary["ts"]):
+        mlflow.log_params({**summary["config"], "k": summary["k"], "n": agg["n"],
+                           "git": summary["git"], "retrieval_only": summary["retrieval_only"]})
+        # overall metrics + per-bucket recall for parallel-coords comparison
+        flat = {m: v for m, v in agg["overall"].items() if v is not None}
+        for dim in ("by_act", "by_question_type"):
+            for name, s in agg[dim].items():
+                if s.get("recall_at_k") is not None:
+                    flat[f"recall/{name}"] = s["recall_at_k"]
+        mlflow.log_metrics(flat)
+    print(f"  logged run to mlflow (sqlite:///{db})")
+
+
 async def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--gold", default=str(_EVAL_DIR / "gold.jsonl"))
@@ -189,6 +218,7 @@ async def main() -> None:
                "retrieval_only": args.retrieval_only, "n_errors": len(errors),
                "config": config, "metrics": agg}
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
+    _log_mlflow(summary, run_dir)
 
     # append the trend ledger
     hist_path = _EVAL_DIR / "history.jsonl"
