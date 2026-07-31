@@ -15,6 +15,8 @@ import uuid
 from collections.abc import AsyncGenerator
 from typing import Any
 
+import mlflow
+from mlflow.entities import SpanType
 from sqlalchemy import Select, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +25,7 @@ from app.models import Chunk
 from app.schemas import ChunkPreview, CitationItem, QueryResponse
 from app.services.embeddings import embed_texts
 from app.services.llm import generate_answer_json, generate_query_variants, stream_answer
+from app.services.tracing import chunk_documents
 
 logger = logging.getLogger(__name__)
 
@@ -138,7 +141,30 @@ async def retrieve_chunks(
 
     best_cosine_distance is the lowest cosine distance the chunk achieved across
     any beam (None if it only came from sparse retrieval).
+
+    Thin traced wrapper: every caller (including scripts/eval.py) gets the retriever
+    span, and `_retrieve` stays free of instrumentation. Inputs are named explicitly
+    because MLflow's automatic capture would serialize `settings` — API key included.
     """
+    with mlflow.start_span("retrieve_chunks", span_type=SpanType.RETRIEVER) as span:
+        span.set_inputs({
+            "question": question,
+            "hybrid": settings.hybrid_retrieval,
+            "beam_queries": settings.beam_queries,
+            "top_k": settings.rag_top_k,
+            "document_ids": [str(d) for d in document_ids] if document_ids else None,
+        })
+        retrieved = await _retrieve(session, question, settings, document_ids)
+        span.set_outputs(chunk_documents(retrieved))
+        return retrieved
+
+
+async def _retrieve(
+    session: AsyncSession,
+    question: str,
+    settings: Settings,
+    document_ids: list[uuid.UUID] | None,
+) -> list[tuple[Chunk, float, float | None]]:
     t0 = time.perf_counter()
 
     n_extra = settings.beam_queries - 1
@@ -352,7 +378,44 @@ def _parse_citations(
     return citations, warnings
 
 
+def _outcome(resp: QueryResponse) -> str:
+    """Coarse success signal for the traces — an HTTP 200 is not the same as a good answer.
+
+    Derived from the response in one place rather than tagged at each branch, so the
+    agentic path is classified by the same rule as the fixed pipeline.
+    """
+    if not resp.retrieved_chunks:
+        return "no_context"
+    if resp.citation_warnings:
+        return "bad_citations"
+    if not resp.citations:
+        return "no_citations"
+    return "ok"
+
+
 async def run_query(
+    session: AsyncSession,
+    question: str,
+    settings: Settings,
+    document_ids: list[uuid.UUID] | None,
+) -> QueryResponse:
+    """Traced entry point for POST /query — one MLflow trace per call."""
+    with mlflow.start_span("run_query", span_type=SpanType.CHAIN) as span:
+        span.set_inputs({"question": question, "document_ids": [str(d) for d in document_ids] if document_ids else None})
+        mlflow.update_current_trace(
+            tags={"mode": "agent" if settings.agentic_mode else "rag", "streaming": "false"}
+        )
+        resp = await _run_query(session, question, settings, document_ids)
+        span.set_outputs({
+            "answer_markdown": resp.answer_markdown,
+            "citations": [c.model_dump() for c in resp.citations],
+            "citation_warnings": resp.citation_warnings,
+        })
+        mlflow.update_current_trace(tags={"outcome": _outcome(resp)})
+        return resp
+
+
+async def _run_query(
     session: AsyncSession,
     question: str,
     settings: Settings,
@@ -415,6 +478,34 @@ async def run_query(
 # ── Streaming query ───────────────────────────────────────────────────────────
 
 async def stream_query(
+    session: AsyncSession,
+    question: str,
+    settings: Settings,
+    document_ids: list[uuid.UUID] | None,
+) -> AsyncGenerator[dict[str, Any], None]:
+    """Traced entry point for POST /query/stream.
+
+    Reassembles the streamed deltas into the final answer so the trace records what the
+    user actually saw — the deltas themselves are not worth storing individually.
+    """
+    with mlflow.start_span("stream_query", span_type=SpanType.CHAIN) as span:
+        span.set_inputs({"question": question, "document_ids": [str(d) for d in document_ids] if document_ids else None})
+        mlflow.update_current_trace(
+            tags={"mode": "agent" if settings.agentic_mode else "rag", "streaming": "true"}
+        )
+        parts: list[str] = []
+        outcome = "no_context"
+        async for event in _stream_query(session, question, settings, document_ids):
+            if event["type"] == "delta":
+                parts.append(event["content"])
+            elif event["type"] == "done":
+                outcome = "ok" if event.get("retrieved_chunks") else "no_context"
+            yield event
+        span.set_outputs({"answer_markdown": "".join(parts)})
+        mlflow.update_current_trace(tags={"outcome": outcome})
+
+
+async def _stream_query(
     session: AsyncSession,
     question: str,
     settings: Settings,

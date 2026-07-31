@@ -5,7 +5,11 @@ import time
 from typing import Any
 
 import httpx
+import mlflow
+from mlflow.entities import SpanType
+
 from app.config import Settings
+from app.services.tracing import set_llm_usage
 
 logger = logging.getLogger(__name__)
 
@@ -36,10 +40,13 @@ async def embed_texts(texts: list[str], settings: Settings) -> list[list[float]]
         body: dict[str, Any] = {"model": settings.openai_embedding_model, "input": texts}
         if settings.openai_embedding_model.startswith("text-embedding-3"):
             body["dimensions"] = settings.embedding_dimensions
-        async with httpx.AsyncClient(timeout=120.0) as client:
-            resp = await client.post(url, headers=headers, json=body)
-            resp.raise_for_status()
-            data = resp.json()
+        with mlflow.start_span("embed_texts", span_type=SpanType.EMBEDDING) as span:
+            span.set_inputs({"n_texts": len(texts), "model": settings.openai_embedding_model})
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                resp = await client.post(url, headers=headers, json=body)
+                resp.raise_for_status()
+                data = resp.json()
+            set_llm_usage(span, settings.openai_embedding_model, data.get("usage"))
         items = sorted(data["data"], key=lambda x: x["index"])
         out = [item["embedding"] for item in items]
         logger.info("embed_texts: openai returned %d vector(s) in %.2fs", len(out), time.perf_counter() - t0)

@@ -6,8 +6,11 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 import httpx
+import mlflow
+from mlflow.entities import SpanType
 
 from app.config import Settings
+from app.services.tracing import set_llm_usage
 
 logger = logging.getLogger(__name__)
 
@@ -151,17 +154,20 @@ async def _openai_json(context_blocks: list[dict[str, Any]], question: str, sett
         ],
         "temperature": 0.2,
     }
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        r = await client.post(
-            "https://api.openai.com/v1/chat/completions",
-            headers={"Authorization": f"Bearer {settings.openai_api_key}", "Content-Type": "application/json"},
-            json=payload,
-        )
-        if not r.is_success:
-            raise ValueError(f"OpenAI API error {r.status_code}: {r.text}")
-        data = r.json()
-    content = data["choices"][0]["message"]["content"]
-    return _parse_json(content)
+    with mlflow.start_span("generate_answer", span_type=SpanType.CHAT_MODEL) as span:
+        span.set_inputs({"question": question, "n_context_chunks": len(context_blocks)})
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            r = await client.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {settings.openai_api_key}", "Content-Type": "application/json"},
+                json=payload,
+            )
+            if not r.is_success:
+                raise ValueError(f"OpenAI API error {r.status_code}: {r.text}")
+            data = r.json()
+        set_llm_usage(span, settings.openai_chat_model, data.get("usage"))
+        content = data["choices"][0]["message"]["content"]
+        return _parse_json(content)
 
 
 async def _vertex_json(context_blocks: list[dict[str, Any]], question: str, settings: Settings) -> dict[str, Any]:
@@ -242,19 +248,22 @@ async def generate_query_variants(question: str, n: int, settings: Settings) -> 
                 "temperature": 0.4,
                 "max_tokens": 300,
             }
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                r = await client.post(
-                    "https://api.openai.com/v1/chat/completions",
-                    headers={
-                        "Authorization": f"Bearer {settings.openai_api_key}",
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
-                )
-                if not r.is_success:
-                    logger.warning("generate_query_variants: OpenAI %s — skipping beam expansion", r.status_code)
-                    return []
-                data = r.json()
+            with mlflow.start_span("query_variants", span_type=SpanType.CHAT_MODEL) as span:
+                span.set_inputs({"question": question, "n": n})
+                async with httpx.AsyncClient(timeout=20.0) as client:
+                    r = await client.post(
+                        "https://api.openai.com/v1/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {settings.openai_api_key}",
+                            "Content-Type": "application/json",
+                        },
+                        json=payload,
+                    )
+                    if not r.is_success:
+                        logger.warning("generate_query_variants: OpenAI %s — skipping beam expansion", r.status_code)
+                        return []
+                    data = r.json()
+                set_llm_usage(span, settings.openai_chat_model, data.get("usage"))
             content = data["choices"][0]["message"]["content"]
             parsed = _parse_json(content)
             variants = [v for v in parsed.get("variants", []) if isinstance(v, str) and v.strip()]
@@ -313,6 +322,9 @@ async def _stream_openai(
     payload = {
         "model": settings.openai_chat_model,
         "stream": True,
+        # Without this OpenAI reports no token usage on streamed responses, and every
+        # streamed query would show up in the traces costing $0.
+        "stream_options": {"include_usage": True},
         "messages": [
             {"role": "system", "content": SYSTEM_PROMPT},
             {
@@ -329,30 +341,35 @@ async def _stream_openai(
     }
 
     logger.info("_stream_openai: opening stream, model=%s", settings.openai_chat_model)
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        async with client.stream(
-            "POST",
-            "https://api.openai.com/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {settings.openai_api_key}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-        ) as r:
-            if not r.is_success:
-                body = await r.aread()
-                raise ValueError(f"OpenAI streaming error {r.status_code}: {body.decode()}")
-            async for line in r.aiter_lines():
-                if not line.startswith("data: "):
-                    continue
-                chunk_str = line[6:].strip()
-                if chunk_str == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(chunk_str)
-                    delta = chunk["choices"][0]["delta"].get("content", "")
+    with mlflow.start_span("stream_answer", span_type=SpanType.CHAT_MODEL) as span:
+        span.set_inputs({"question": question, "n_context_chunks": len(context_blocks)})
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            async with client.stream(
+                "POST",
+                "https://api.openai.com/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {settings.openai_api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+            ) as r:
+                if not r.is_success:
+                    body = await r.aread()
+                    raise ValueError(f"OpenAI streaming error {r.status_code}: {body.decode()}")
+                async for line in r.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    chunk_str = line[6:].strip()
+                    if chunk_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(chunk_str)
+                    except json.JSONDecodeError:
+                        continue
+                    # The usage chunk arrives last and carries an empty `choices` list.
+                    set_llm_usage(span, settings.openai_chat_model, chunk.get("usage"))
+                    choices = chunk.get("choices") or []
+                    delta = choices[0].get("delta", {}).get("content", "") if choices else ""
                     if delta:
                         yield delta
-                except (json.JSONDecodeError, KeyError, IndexError):
-                    continue
     logger.info("_stream_openai: stream complete")
