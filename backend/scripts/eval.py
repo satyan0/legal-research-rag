@@ -31,7 +31,6 @@ import json
 import statistics
 import subprocess
 import sys
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -46,6 +45,10 @@ from app.services.rag import retrieve_chunks, run_query  # noqa: E402
 _EVAL_DIR = _PROJECT_ROOT / "data" / "eval"
 
 
+def _read_jsonl(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
 def _git_commit() -> str:
     try:
         return subprocess.check_output(
@@ -53,6 +56,16 @@ def _git_commit() -> str:
         ).strip()
     except Exception:
         return "unknown"
+
+
+def _row_identity(row: dict) -> dict:
+    """The gold fields carried onto every result row, so `_aggregate` can bucket it."""
+    return {
+        "id": row["id"],
+        "act": row["act"],
+        "question_type": row["question_type"],
+        "names_section": row.get("question_names_section", False),
+    }
 
 
 async def _score_row(row: dict, settings, k: int, retrieval_only: bool) -> dict:
@@ -66,10 +79,7 @@ async def _score_row(row: dict, settings, k: int, retrieval_only: bool) -> dict:
 
         hit_rank = next((i for i, cid in enumerate(ranked) if cid in relevant), None)
         out = {
-            "id": row["id"],
-            "act": row["act"],
-            "question_type": row["question_type"],
-            "names_section": row.get("question_names_section", False),
+            **_row_identity(row),
             "recall_at_k": 1.0 if hit_rank is not None and hit_rank < k else 0.0,
             "mrr": 1.0 / (hit_rank + 1) if hit_rank is not None else 0.0,
             "ranked_top": ranked[:k],
@@ -130,14 +140,13 @@ def _print_summary(agg: dict, hist_path: Path) -> None:
         print(f"    {qt:20} recall@k={s['recall_at_k']}  mrr={s['mrr']}  (n={s['n']})")
     # trend: last few runs from the ledger
     if hist_path.exists():
-        rows = [json.loads(l) for l in hist_path.read_text().splitlines() if l.strip()]
         print("\n  trend (recall@k / mrr, latest last):")
-        for h in rows[-6:]:
+        for h in _read_jsonl(hist_path)[-6:]:
             print(f"    {h['ts'][:19]}  {h.get('label',''):12} "
                   f"recall@k={h['recall_at_k']}  mrr={h['mrr']}  ({h['n']} rows, {h['git']})")
 
 
-def _log_mlflow(summary: dict, run_dir: Path) -> None:
+def _log_mlflow(summary: dict) -> None:
     """Log this run to a local MLflow store (best-effort; skipped if unavailable).
 
     Per-run artifacts already live in runs/<ts>/; MLflow just holds the
@@ -177,7 +186,7 @@ async def main() -> None:
     args = ap.parse_args()
 
     settings = get_settings()
-    gold = [json.loads(l) for l in open(args.gold)]
+    gold = _read_jsonl(Path(args.gold))
     if args.limit:
         gold = gold[: args.limit]
     print(f"scoring {len(gold)} rows  (k={args.k}, retrieval_only={args.retrieval_only}, "
@@ -192,10 +201,7 @@ async def main() -> None:
             try:
                 return await _score_row(row, settings, args.k, args.retrieval_only)
             except Exception as e:  # one bad row shouldn't sink the whole run
-                return {"id": row["id"], "act": row["act"],
-                        "question_type": row["question_type"],
-                        "names_section": row.get("question_names_section", False),
-                        "error": str(e), "recall_at_k": 0.0, "mrr": 0.0}
+                return {**_row_identity(row), "error": str(e), "recall_at_k": 0.0, "mrr": 0.0}
 
     results = await asyncio.gather(*(worker(r) for r in gold))
     errors = [r for r in results if "error" in r]
@@ -203,6 +209,7 @@ async def main() -> None:
     agg = _aggregate(results)
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    git = _git_commit()
     run_dir = _EVAL_DIR / "runs" / (f"{ts}_{args.label}" if args.label else ts)
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "results.jsonl").write_text(
@@ -219,17 +226,15 @@ async def main() -> None:
         "max_cosine_distance": settings.max_cosine_distance,
         "agentic_mode": settings.agentic_mode,
     }
-    summary = {"ts": ts, "label": args.label, "git": _git_commit(), "k": args.k,
-               "retrieval_only": args.retrieval_only, "n_errors": len(errors),
-               "config": config, "metrics": agg}
+    run_id = {"ts": ts, "label": args.label, "git": git, "k": args.k,
+              "retrieval_only": args.retrieval_only, "config": config}
+    summary = {**run_id, "n_errors": len(errors), "metrics": agg}
     (run_dir / "summary.json").write_text(json.dumps(summary, indent=2))
-    _log_mlflow(summary, run_dir)
+    _log_mlflow(summary)
 
     # append the trend ledger
     hist_path = _EVAL_DIR / "history.jsonl"
-    hist_row = {"ts": ts, "label": args.label, "git": _git_commit(), "n": agg["n"],
-                "k": args.k, "retrieval_only": args.retrieval_only,
-                **agg["overall"], "config": config}
+    hist_row = {**run_id, "n": agg["n"], **agg["overall"]}
     with hist_path.open("a") as f:
         f.write(json.dumps(hist_row, ensure_ascii=False) + "\n")
 

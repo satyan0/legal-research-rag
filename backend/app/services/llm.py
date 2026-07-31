@@ -93,29 +93,24 @@ committed before that date are governed by the old codes, after
 by the new. Always check which regime applies based on the date
 of the alleged act."""
 
+_MOCK_PREFIX = (
+    "**Mock LLM response.** Configure `LLM_BACKEND=openai` or `vertex` for real answers.\n\n"
+)
+
 
 async def generate_answer_json(context_blocks: list[dict[str, Any]], question: str, settings: Settings) -> dict[str, Any]:
     if settings.llm_backend == "mock":
-        first = context_blocks[0] if context_blocks else None
-        cid = str(first["id"]) if first else "unknown"
-        pages = f"{first['page_start']}-{first['page_end']}" if first else "n/a"
+        if not context_blocks:
+            return {"answer_markdown": _MOCK_PREFIX + "No context was retrieved.", "citations": []}
+        first = context_blocks[0]
+        pages = f"{first['page_start']}-{first['page_end']}"
         return {
             "answer_markdown": (
-                "**Mock LLM response.** Configure `LLM_BACKEND=openai` or `vertex` for real answers.\n\n"
-                f"Top retrieved chunk: [{cid}](chunk) covering pages {pages}."
+                f"{_MOCK_PREFIX}Top retrieved excerpt: [{first['tag']}] covering pages {pages}."
             ),
-            "citations": (
-                [
-                    {
-                        "chunk_id": cid,
-                        "document_id": str(first.get("document_id", "")),
-                        "pages": pages,
-                        "quote": (first or {}).get("text", "")[:280],
-                    }
-                ]
-                if first
-                else []
-            ),
+            # Same {source, quote} shape the real backends are asked for, so the
+            # mock path exercises the same citation-resolution code in rag.py.
+            "citations": [{"source": first["tag"], "quote": first["text"][:280]}],
         }
 
     if settings.llm_backend == "openai":
@@ -128,13 +123,11 @@ async def generate_answer_json(context_blocks: list[dict[str, Any]], question: s
 
 
 def _format_context(context_blocks: list[dict[str, Any]]) -> str:
-    parts: list[str] = []
-    for i, c in enumerate(context_blocks):
-        tag = c.get("tag", f"S{i + 1}")
-        parts.append(
-            f"[{tag}] (pages {c['page_start']}-{c['page_end']})\n{c['text']}\n"
-        )
-    return "\n".join(parts)
+    """Render context as tagged excerpts — the tags are what the model cites back."""
+    return "\n".join(
+        f"[{c['tag']}] (pages {c['page_start']}-{c['page_end']})\n{c['text']}\n"
+        for c in context_blocks
+    )
 
 
 async def _openai_json(context_blocks: list[dict[str, Any]], question: str, settings: Settings) -> dict[str, Any]:
@@ -293,11 +286,7 @@ async def stream_answer(
     if settings.llm_backend == "mock":
         first = context_blocks[0] if context_blocks else None
         pages = f"{first['page_start']}-{first['page_end']}" if first else "n/a"
-        mock = (
-            "**Mock streaming response.** Configure `LLM_BACKEND=openai` or `vertex` "
-            "for real answers.\n\n"
-            f"Top retrieved chunk covers pages **{pages}**."
-        )
+        mock = f"{_MOCK_PREFIX}Top retrieved chunk covers pages **{pages}**."
         for word in mock.split(" "):
             yield word + " "
             await asyncio.sleep(0.04)

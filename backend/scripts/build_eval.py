@@ -50,33 +50,46 @@ def _header_re(num: str) -> re.Pattern[str]:
     return re.compile(r"(?m)^\s*" + re.escape(num) + r"\s*\.\s*[A-Z(]")
 
 
-def _load_corpus(engine) -> tuple[dict[str, str], dict[str, list[tuple[str, int, str]]]]:
-    """Return (act -> document_id, act -> [(chunk_id, chunk_index, text), ...])."""
+def _load_corpus(engine) -> tuple[dict[str, str], dict[str, list[tuple[str, str]]]]:
+    """Return (act -> document_id, act -> [(chunk_id, text), ...] in chunk order)."""
     with engine.connect() as conn:
         fn_to_id = {
             fn: str(cid)
             for cid, fn in conn.execute(text("SELECT id, filename FROM documents")).all()
         }
         act_to_docid: dict[str, str] = {}
-        chunks: dict[str, list[tuple[str, int, str]]] = {}
+        chunks: dict[str, list[tuple[str, str]]] = {}
         for act, fn in _ACT_TO_FILENAME.items():
             if fn not in fn_to_id:
                 raise SystemExit(f"'{fn}' not ingested — run scripts.ingest_local first.")
             did = fn_to_id[fn]
             act_to_docid[act] = did
             rows = conn.execute(
-                text("SELECT id, chunk_index, text FROM chunks "
-                     "WHERE document_id=:d ORDER BY chunk_index"),
+                text("SELECT id, text FROM chunks WHERE document_id=:d ORDER BY chunk_index"),
                 {"d": did},
             ).all()
-            chunks[act] = [(str(i), ix, t) for i, ix, t in rows]
+            chunks[act] = [(str(i), t) for i, t in rows]
     return act_to_docid, chunks
 
 
-def _locate(chunks: list[tuple[str, int, str]], num: str) -> list[str]:
+def _locate(chunks: list[tuple[str, str]], num: str) -> list[str]:
     """Chunk ids whose text contains the section-<num> body header."""
     pat = _header_re(num)
-    return [cid for cid, _ix, t in chunks if pat.search(t)]
+    return [cid for cid, t in chunks if pat.search(t)]
+
+
+def _names_section(question: str, num: str) -> bool:
+    """True if the question hands the answer over by naming its own section number."""
+    return bool(re.search(r"[Ss]ection\s+" + re.escape(num) + r"\b", question))
+
+
+def _selfcheck() -> None:
+    """Cheap guard on the two regexes everything else depends on."""
+    body = [("c1", "…prescribed.\n100. Whoever causes death by\n"), ("c2", "see section 100 above")]
+    assert _locate(body, "100") == ["c1"], "header regex must not match cross-references"
+    assert _locate(body, "10") == [], "header regex must not match a number prefix"
+    assert _names_section("What does Section 100 cover?", "100")
+    assert not _names_section("When is causing death not murder?", "100")
 
 
 def main() -> None:
@@ -89,8 +102,9 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
+    _selfcheck()
     random.seed(args.seed)
-    rows = [json.loads(l) for l in open(args.src)]
+    rows = [json.loads(l) for l in Path(args.src).read_text().splitlines() if l.strip()]
 
     settings = get_settings()
     engine = create_engine(settings.database_url_sync)
@@ -111,7 +125,6 @@ def main() -> None:
             if not relevant:
                 unlocated += 1
                 continue
-            names_sec = bool(re.search(r"[Ss]ection\s+" + re.escape(sec) + r"\b", r["question"]))
             gold.append({
                 "id": f"{act.replace(' ', '')}_{sec}_{qt}",
                 "question": r["question"],
@@ -122,7 +135,7 @@ def main() -> None:
                 "reference_answer": r["answer"],
                 "document_id": act_to_docid[act],
                 "relevant_chunk_ids": relevant,
-                "question_names_section": names_sec,
+                "question_names_section": _names_section(r["question"], sec),
             })
 
     out = Path(args.out)
