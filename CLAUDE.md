@@ -94,5 +94,44 @@ A ReAct loop over four tools (`app/services/tools/`, registered in `tools/regist
 ### Frontend (`frontend/src/`)
 `api.ts` is the whole backend contract (types + fetch wrappers + SSE parser for `/query/stream`). `App.tsx` is the single-page UI (upload, poll status, ask, render markdown answer with citations linking to `pdfUrl(docId, page)`). Backend base URL comes from `VITE_API_BASE` (empty = same origin).
 
+## Observability (`app/services/tracing.py`)
+
+Every query, eval row, and ingested PDF writes one **MLflow trace** to the same store the
+eval runs use (`data/eval/mlflow.db` by default, `TRACING_ENABLED=false` to switch off).
+A trace carries the span tree, per-span latency, token counts, USD cost, the final answer,
+and the chunks retrieved:
+
+```
+run_query (CHAIN)  tags: mode=rag|agent|eval|ingest, streaming, outcome
+├─ retrieve_chunks (RETRIEVER)   outputs = the chunks, with pages/act/section/rrf
+├─ query_variants  (CHAT_MODEL)  beam expansion — not free, so it gets its own span
+├─ embed_texts     (EMBEDDING)
+└─ generate_answer (CHAT_MODEL)  outputs = answer_markdown + citations
+```
+
+```bash
+mlflow ui --backend-store-uri sqlite:///data/eval/mlflow.db   # from the repo root
+python -m scripts.obs                    # aggregates: success rate, p50/p95, tokens, spend
+python -m scripts.obs --trace <id>       # one query: answer + chunks it read
+```
+
+Rules when touching this:
+
+- **A new LLM/embedding call site must call `set_llm_usage`** or its tokens and cost
+  vanish from every total with no error. It is the one place the MLflow attribute keys
+  live (`mlflow.llm.model` + provider + `mlflow.chat.tokenUsage`); MLflow prices the call
+  itself from those, which is why there is no price table in this repo.
+- **Never let MLflow auto-capture a function taking `Settings`** — its repr contains
+  `openai_api_key`. Instrumented entry points name their inputs explicitly, which is why
+  `run_query`/`retrieve_chunks`/`ingest_document` are thin traced wrappers around private
+  `_run_query`/`_retrieve`/`_ingest` bodies.
+- **Success is a tag, not an HTTP status.** `rag._outcome` derives `ok` / `no_context` /
+  `no_citations` / `bad_citations` from the response in one place; exceptions become
+  `state=ERROR` for free.
+- Streaming needs `stream_options={"include_usage": true}` on the OpenAI payload, and the
+  usage arrives in a final chunk whose `choices` list is empty.
+- Traces export on a background queue, so **scripts must call
+  `mlflow.flush_trace_async_logging()`** before exiting or the last traces are lost.
+
 ## Storage URIs
 Blobs are addressed by scheme-prefixed URIs stored on `Document.storage_uri`: `local://<abs-path>` and `gcs://<bucket>/<path>`. `routers/documents.py` and `storage.py` both branch on this prefix — keep them in sync when adding a backend.
