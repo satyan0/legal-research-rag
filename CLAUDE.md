@@ -2,6 +2,21 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Code style (applies to every change)
+
+Write the least code that does the job, then stop.
+
+- **Reuse before you write.** Check for an existing helper in the same module (`_rrf_fuse`, `_chunk_to_preview`, `_context_blocks`, `_read_jsonl`) before adding one. Stdlib beats a new dependency; a new dependency is a last resort.
+- **No speculative structure.** No interface with one implementation, no factory for one product, no config knob for a value that never changes, no scaffolding "for later". The three-backend split (`mock`/`openai`/`vertex`) is the exception — it already exists and pays for itself.
+- **One source of truth per contract.** The citation shape, the context-block shape, and the storage-URI scheme each live in exactly one place. When a producer changes, change every consumer in the same commit — the `mock` backend counts as a consumer.
+- **Fix causes, not symptoms.** Before editing a function, grep its callers; one guard in the shared function beats a guard in each caller.
+- **Deletion over addition.** Dead defensive branches (`.get(k, fallback)` for a key the only caller always sets) are noise — delete them.
+- **Prefer boring.** Someone debugs this at 3am. Comments explain *why*, not *what*.
+- **Leave one runnable check** for non-trivial logic (a parser, a regex, a scoring branch): a `_selfcheck()` or an `if __name__ == "__main__"` assert block in the same file. No test framework — there is no suite. Trivial one-liners need no check.
+- **Mark deliberate corners** with a `# ponytail:` comment naming the ceiling and the upgrade path (see the bounded `asyncio.gather` in `scripts/eval.py`).
+
+Never simplify away: input validation at trust boundaries, error handling that prevents data loss, or anything explicitly requested.
+
 ## Overview
 
 Legal Research RAG for Indian law: a FastAPI backend (pgvector) that ingests PDFs into page-aware, section-tagged chunks and answers questions with citations, plus a Vite + React frontend. Retrieval is hybrid (dense + sparse) with multi-query beam search; an optional agentic ReAct mode with tool-calling and a citation critic can replace the fixed pipeline.

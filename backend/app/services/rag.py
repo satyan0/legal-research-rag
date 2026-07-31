@@ -293,8 +293,63 @@ def _quote_supported(quote: str, source_text: str, min_len: int = 12) -> bool:
     return q in _norm(source_text)
 
 
-assert _quote_supported("causes death by\ndoing an act", "100. Whoever CAUSES death by doing an act…")
-assert not _quote_supported("imprisonment for life for treason", "100. Whoever causes death by doing an act…")
+# ── Context blocks & citations ────────────────────────────────────────────────
+
+def _context_blocks(context: list[tuple[Chunk, float, float | None]]) -> list[dict[str, Any]]:
+    """Serialize the context window for the LLM.
+
+    Each excerpt gets a short tag (S1, S2, …) the model cites instead of a UUID —
+    LLMs echo tags reliably but transcribe UUIDs badly. We resolve the tag back to
+    the real chunk in code, so the model never sees or types an id.
+    """
+    return [
+        {
+            "tag": f"S{i + 1}",
+            "id": str(c.id),
+            "document_id": str(c.document_id),
+            "page_start": c.page_start,
+            "page_end": c.page_end,
+            "text": c.text,
+        }
+        for i, (c, _, _) in enumerate(context)
+    ]
+
+
+def _parse_citations(
+    citations_raw: Any,
+    context_blocks: list[dict[str, Any]],
+) -> tuple[list[CitationItem], list[str]]:
+    """Resolve model-emitted {source, quote} pairs against the context window.
+
+    Returns (citations, warnings). A warning means the *reference* was broken —
+    an unknown tag — and the citation is dropped. Quote mismatches are kept as a
+    separate `quote_verified` signal: the reference is still valid (right chunk
+    and page) even when the quote is loose.
+    """
+    tag_map = {b["tag"]: b for b in context_blocks}
+    citations: list[CitationItem] = []
+    warnings: list[str] = []
+
+    for item in citations_raw or []:
+        if not isinstance(item, dict):
+            continue
+        tag = str(item.get("source", "")).strip()
+        blk = tag_map.get(tag)
+        if not blk:
+            warnings.append(f"Citation source {tag!r} is not a valid excerpt tag.")
+            continue
+        quote = item.get("quote")
+        citations.append(
+            CitationItem(
+                chunk_id=blk["id"],
+                document_id=blk["document_id"],
+                pages=f"{blk['page_start']}-{blk['page_end']}",
+                quote=quote,
+                # Deterministic — catches paraphrase/fabrication regardless of model.
+                quote_verified=_quote_supported(str(quote), blk["text"]) if quote else None,
+            )
+        )
+    return citations, warnings
 
 
 async def run_query(
@@ -330,21 +385,7 @@ async def run_query(
         len(context), len(retrieved[: settings.rag_context_chunks]), settings.max_cosine_distance,
     )
 
-    # Each excerpt gets a short tag (S1, S2, …) the model cites instead of a
-    # UUID — LLMs echo tags reliably but transcribe UUIDs badly. We resolve the
-    # tag back to the real chunk in code, so the model never sees/types an id.
-    context_blocks: list[dict[str, Any]] = [
-        {
-            "tag": f"S{i + 1}",
-            "id": str(c.id),
-            "document_id": str(c.document_id),
-            "page_start": c.page_start,
-            "page_end": c.page_end,
-            "text": c.text,
-        }
-        for i, (c, _, _) in enumerate(context)
-    ]
-    tag_map = {b["tag"]: b for b in context_blocks}
+    context_blocks = _context_blocks(context)
 
     logger.info(
         "run_query: calling LLM backend='%s' with %d context chunk(s)",
@@ -355,37 +396,9 @@ async def run_query(
     logger.info("run_query: LLM responded in %.2fs", time.perf_counter() - t_llm)
 
     answer = str(raw.get("answer_markdown", "")).strip() or "Empty model response."
-    citations_raw = raw.get("citations") or []
-    citations: list[CitationItem] = []
-    warnings: list[str] = []
-    for item in citations_raw:
-        if not isinstance(item, dict):
-            continue
-        tag = str(item.get("source", "")).strip()
-        blk = tag_map.get(tag)
-        if not blk:
-            # Reference error — the link is broken. This is the only kind of
-            # citation *warning*; it drops the citation.
-            warnings.append(f"Citation source {tag!r} is not a valid excerpt tag.")
-            continue
-        quote = item.get("quote")
-        # Quote verification is a separate quality signal, not a link error: the
-        # reference is valid (correct chunk/page) even if the quote is loose.
-        # Deterministic — catches paraphrase/fabrication regardless of model.
-        verified = _quote_supported(str(quote), blk["text"]) if quote else None
-        citations.append(
-            CitationItem(
-                chunk_id=blk["id"],
-                document_id=blk["document_id"],
-                pages=f"{blk['page_start']}-{blk['page_end']}",
-                quote=quote,
-                quote_verified=verified,
-            )
-        )
-
-    if warnings:
-        for w in warnings:
-            logger.warning("run_query: citation warning — %s", w)
+    citations, warnings = _parse_citations(raw.get("citations"), context_blocks)
+    for w in warnings:
+        logger.warning("run_query: citation warning — %s", w)
 
     logger.info(
         "run_query: done — %d citation(s), %d warning(s)",
@@ -440,16 +453,7 @@ async def stream_query(
         len(context), len(retrieved[: settings.rag_context_chunks]), settings.max_cosine_distance,
     )
 
-    context_blocks: list[dict[str, Any]] = [
-        {
-            "id": str(c.id),
-            "document_id": str(c.document_id),
-            "page_start": c.page_start,
-            "page_end": c.page_end,
-            "text": c.text,
-        }
-        for c, _, _ in context
-    ]
+    context_blocks = _context_blocks(context)
 
     chunk_previews = [_chunk_to_preview(c).model_dump() for c, _, _ in retrieved]
 
@@ -464,3 +468,35 @@ async def stream_query(
 
     logger.info("stream_query: streamed %d token(s) in %.2fs", token_count, time.perf_counter() - t0)
     yield {"type": "done", "retrieved_chunks": chunk_previews, "citations": [], "citation_warnings": []}
+
+
+# ── Self-check ────────────────────────────────────────────────────────────────
+# Run with: python -m app.services.rag
+
+if __name__ == "__main__":
+    _body = "100. Whoever CAUSES death by doing an act…"
+    assert _quote_supported("causes death by\ndoing an act", _body)
+    assert not _quote_supported("imprisonment for life for treason", _body)
+
+    _blocks = _context_blocks([])
+    assert _blocks == []
+
+    class _FakeChunk:
+        id, document_id, page_start, page_end, text = "c1", "d1", 3, 4, _body
+
+    _blocks = _context_blocks([(_FakeChunk(), 0.5, 0.2)])
+    assert _blocks[0]["tag"] == "S1"
+
+    _cits, _warns = _parse_citations(
+        [
+            {"source": "S1", "quote": "whoever causes death"},
+            {"source": "S1", "quote": "a quote that is nowhere in the excerpt"},
+            {"source": "S9", "quote": "unknown tag"},
+            "not a dict",
+        ],
+        _blocks,
+    )
+    assert [c.quote_verified for c in _cits] == [True, False]
+    assert _cits[0].chunk_id == "c1" and _cits[0].pages == "3-4"
+    assert len(_warns) == 1
+    print("rag self-check OK")

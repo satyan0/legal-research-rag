@@ -21,6 +21,8 @@ export type CitationItem = {
   document_id: string;
   pages: string;
   quote: string | null;
+  /** null = nothing to verify; false = quote is not a verbatim span of the cited excerpt. */
+  quote_verified: boolean | null;
 };
 
 export type QueryResponse = {
