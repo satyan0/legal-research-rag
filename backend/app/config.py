@@ -56,6 +56,14 @@ class Settings(BaseSettings):
     # agent one revision round. Adds ~1 extra LLM call per turn.
     agent_enable_critic: bool = True
 
+    # ── Observability (MLflow tracing) ───────────────────────────────────────
+    # One trace per query/eval row/ingested doc: latency, tokens, USD cost, the
+    # answer, and the chunks retrieved. Empty URI = local sqlite at
+    # data/eval/mlflow.db, the same store the eval runs use.
+    tracing_enabled: bool = True
+    mlflow_tracking_uri: str = ""
+    mlflow_experiment: str = "legal-rag"
+
     cors_origins: str = "http://localhost:5173"
 
     chunk_target_tokens: int = 600

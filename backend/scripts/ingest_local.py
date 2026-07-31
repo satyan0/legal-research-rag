@@ -35,6 +35,7 @@ sys.path.insert(0, str(_BACKEND_DIR))
 
 import shutil  # noqa: E402
 
+import mlflow  # noqa: E402
 from sqlalchemy import delete, select  # noqa: E402
 
 from app.config import get_settings  # noqa: E402
@@ -42,6 +43,7 @@ from app.db import SessionLocal, init_models  # noqa: E402
 from app.models import Chunk, Document, DocumentStatus  # noqa: E402
 from app.services.ingest import ingest_document  # noqa: E402
 from app.services.storage import get_storage  # noqa: E402
+from app.services.tracing import init_tracing  # noqa: E402
 
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -84,6 +86,7 @@ async def _reset_db(session) -> None:
 
 async def _ingest_folder(folder: Path, force: bool, list_only: bool, reset: bool) -> None:
     settings = get_settings()
+    init_tracing(settings)
     storage = get_storage(settings)
 
     await init_models()
@@ -203,6 +206,8 @@ def main() -> None:
             return
 
     asyncio.run(_ingest_folder(folder, force=args.force, list_only=args.list_only, reset=args.reset))
+    # Traces export on a background queue — without this the process can exit first.
+    mlflow.flush_trace_async_logging()
 
 
 if __name__ == "__main__":

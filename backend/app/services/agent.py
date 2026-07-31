@@ -27,6 +27,8 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 import httpx
+import mlflow
+from mlflow.entities import SpanType
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
@@ -34,6 +36,7 @@ from app.models import Chunk
 from app.schemas import ChunkPreview, CitationItem, QueryResponse
 from app.services.llm import SYSTEM_PROMPT, _parse_json
 from app.services.tools import ALL_TOOLS, TOOL_SCHEMAS, get_tool
+from app.services.tracing import set_llm_usage
 
 logger = logging.getLogger(__name__)
 
@@ -117,7 +120,10 @@ async def _openai_chat(
     temperature: float = 0.2,
     response_format: dict[str, Any] | None = None,
     timeout: float = 120.0,
+    span_name: str = "agent_llm",
 ) -> dict[str, Any]:
+    """The single OpenAI chokepoint for the agent — ReAct loop, critic, and both
+    streaming continuations all route through here, so tracing it covers every call."""
     if not settings.openai_api_key:
         raise ValueError("OPENAI_API_KEY is required for agentic mode")
 
@@ -132,18 +138,23 @@ async def _openai_chat(
     if response_format:
         payload["response_format"] = response_format
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        r = await client.post(
-            "https://api.openai.com/v1/chat/completions",
-            headers={
-                "Authorization": f"Bearer {settings.openai_api_key}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-        )
-        if not r.is_success:
-            raise ValueError(f"OpenAI API error {r.status_code}: {r.text}")
-        return r.json()
+    with mlflow.start_span(span_name, span_type=SpanType.CHAT_MODEL) as span:
+        span.set_inputs({"messages": messages, "n_tools": len(tools or [])})
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            r = await client.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {settings.openai_api_key}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+            )
+            if not r.is_success:
+                raise ValueError(f"OpenAI API error {r.status_code}: {r.text}")
+            data = r.json()
+        set_llm_usage(span, settings.openai_chat_model, data.get("usage"))
+        span.set_outputs(data["choices"][0]["message"])
+        return data
 
 
 # ── Tool execution ────────────────────────────────────────────────────────────
@@ -156,7 +167,24 @@ async def _execute_tool_call(
     raw_arguments: str,
     document_ids: list[uuid.UUID] | None,
 ) -> dict[str, Any]:
-    """Run a single tool call and return its result dict (or an error payload)."""
+    """Run a single tool call and return its result dict (or an error payload).
+
+    Traced wrapper — the span is what makes the ReAct trajectory readable in MLflow.
+    """
+    with mlflow.start_span(f"tool:{tool_name}", span_type=SpanType.TOOL) as span:
+        span.set_inputs({"arguments": raw_arguments})
+        result = await _run_tool(session, settings, tool_name, raw_arguments, document_ids)
+        span.set_outputs(result)
+        return result
+
+
+async def _run_tool(
+    session: AsyncSession,
+    settings: Settings,
+    tool_name: str,
+    raw_arguments: str,
+    document_ids: list[uuid.UUID] | None,
+) -> dict[str, Any]:
     tool = get_tool(tool_name)
     if not tool:
         return {"error": f"Unknown tool '{tool_name}'. Available: {[t.name for t in ALL_TOOLS]}"}
@@ -381,6 +409,7 @@ async def _critique(
             temperature=0.0,
             response_format={"type": "json_object"},
             timeout=60.0,
+            span_name="critic",
         )
         content = resp["choices"][0]["message"].get("content", "{}")
         parsed = _parse_json(content)

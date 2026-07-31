@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import get_settings
 from app.db import init_models
 from app.routers import documents, query
+from app.services.tracing import init_tracing
 
 logging.basicConfig(
     level=logging.INFO,
@@ -20,6 +21,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("application starting up")
+    init_tracing(get_settings())
     await init_models()
     logger.info("database tables ready")
     yield

@@ -34,6 +34,9 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import mlflow
+from mlflow.entities import SpanType
+
 _BACKEND_DIR = Path(__file__).resolve().parent.parent
 _PROJECT_ROOT = _BACKEND_DIR.parent
 sys.path.insert(0, str(_BACKEND_DIR))
@@ -41,6 +44,7 @@ sys.path.insert(0, str(_BACKEND_DIR))
 from app.config import get_settings  # noqa: E402
 from app.db import SessionLocal  # noqa: E402
 from app.services.rag import retrieve_chunks, run_query  # noqa: E402
+from app.services.tracing import init_tracing  # noqa: E402
 
 _EVAL_DIR = _PROJECT_ROOT / "data" / "eval"
 
@@ -68,41 +72,52 @@ def _row_identity(row: dict) -> dict:
     }
 
 
-async def _score_row(row: dict, settings, k: int, retrieval_only: bool) -> dict:
-    """Run one gold question through the pipeline and score it."""
+async def _score_row(row: dict, settings, k: int, retrieval_only: bool, label: str) -> dict:
+    """Run one gold question through the pipeline and score it.
+
+    The `eval_row` span is the trace root, so the retrieval and answer spans nest under
+    it and each row's tokens/cost are attributable to this run's label in the MLflow UI.
+    """
     relevant = set(row["relevant_chunk_ids"])
     # Whole-corpus search (document_ids=None) — the Constitution stays in as a
     # distractor, which is the honest retrieval test.
-    async with SessionLocal() as session:
-        ranked_pairs = await retrieve_chunks(session, row["question"], settings, None)
-        ranked = [str(c.id) for c, _score, _dist in ranked_pairs]
+    with mlflow.start_span("eval_row", span_type=SpanType.CHAIN) as span:
+        span.set_inputs({"id": row["id"], "question": row["question"]})
+        mlflow.update_current_trace(
+            tags={"mode": "eval", "eval_label": label or "(none)",
+                  "gold_id": row["id"], "act": row["act"]}
+        )
+        async with SessionLocal() as session:
+            ranked_pairs = await retrieve_chunks(session, row["question"], settings, None)
+            ranked = [str(c.id) for c, _score, _dist in ranked_pairs]
 
-        hit_rank = next((i for i, cid in enumerate(ranked) if cid in relevant), None)
-        out = {
-            **_row_identity(row),
-            "recall_at_k": 1.0 if hit_rank is not None and hit_rank < k else 0.0,
-            "mrr": 1.0 / (hit_rank + 1) if hit_rank is not None else 0.0,
-            "ranked_top": ranked[:k],
-            "relevant": sorted(relevant),
-        }
+            hit_rank = next((i for i, cid in enumerate(ranked) if cid in relevant), None)
+            out = {
+                **_row_identity(row),
+                "recall_at_k": 1.0 if hit_rank is not None and hit_rank < k else 0.0,
+                "mrr": 1.0 / (hit_rank + 1) if hit_rank is not None else 0.0,
+                "ranked_top": ranked[:k],
+                "relevant": sorted(relevant),
+            }
 
-        if not retrieval_only:
-            qr = await run_query(session, row["question"], settings, None)
-            n_kept = len(qr.citations)          # citations with a valid reference
-            n_ref_err = len(qr.citation_warnings)  # dropped: broken references
-            cited_ids = [c.chunk_id for c in qr.citations]
-            # (B) reference validity and quote-verified are separate signals
-            emitted = n_kept + n_ref_err
-            out["citation_validity"] = (n_kept / emitted) if emitted else None
-            verifiable = [c.quote_verified for c in qr.citations if c.quote_verified is not None]
-            out["quote_verified_rate"] = (
-                sum(verifiable) / len(verifiable) if verifiable else None
-            )
-            out["citation_section_accuracy"] = (
-                float(any(cid in relevant for cid in cited_ids)) if n_kept else None
-            )
-            out["answer_markdown"] = qr.answer_markdown
-            out["citations"] = cited_ids
+            if not retrieval_only:
+                qr = await run_query(session, row["question"], settings, None)
+                n_kept = len(qr.citations)          # citations with a valid reference
+                n_ref_err = len(qr.citation_warnings)  # dropped: broken references
+                cited_ids = [c.chunk_id for c in qr.citations]
+                # (B) reference validity and quote-verified are separate signals
+                emitted = n_kept + n_ref_err
+                out["citation_validity"] = (n_kept / emitted) if emitted else None
+                verifiable = [c.quote_verified for c in qr.citations if c.quote_verified is not None]
+                out["quote_verified_rate"] = (
+                    sum(verifiable) / len(verifiable) if verifiable else None
+                )
+                out["citation_section_accuracy"] = (
+                    float(any(cid in relevant for cid in cited_ids)) if n_kept else None
+                )
+                out["answer_markdown"] = qr.answer_markdown
+                out["citations"] = cited_ids
+        span.set_outputs({m: out.get(m) for m in ("recall_at_k", "mrr", "citation_validity")})
     return out
 
 
@@ -147,20 +162,12 @@ def _print_summary(agg: dict, hist_path: Path) -> None:
 
 
 def _log_mlflow(summary: dict) -> None:
-    """Log this run to a local MLflow store (best-effort; skipped if unavailable).
+    """Log this run's params+metrics to MLflow (tracking URI already set by init_tracing).
 
-    Per-run artifacts already live in runs/<ts>/; MLflow just holds the
-    params+metrics for the comparison UI. Browse (from repo root):
+    Per-run artifacts still live in runs/<ts>/; MLflow holds the comparison UI, and the
+    per-row traces logged during scoring. Browse (from repo root):
         mlflow ui --backend-store-uri sqlite:///data/eval/mlflow.db
     """
-    try:
-        import mlflow
-    except ImportError:
-        print("  (mlflow not installed — skipping tracking; `pip install mlflow`)")
-        return
-    db = (_EVAL_DIR / "mlflow.db").resolve()
-    mlflow.set_tracking_uri(f"sqlite:///{db}")
-    mlflow.set_experiment("legal-rag-eval")
     agg = summary["metrics"]
     with mlflow.start_run(run_name=summary["label"] or summary["ts"]):
         mlflow.log_params({**summary["config"], "k": summary["k"], "n": agg["n"],
@@ -172,7 +179,7 @@ def _log_mlflow(summary: dict) -> None:
                 if s.get("recall_at_k") is not None:
                     flat[f"recall/{name}"] = s["recall_at_k"]
         mlflow.log_metrics(flat)
-    print(f"  logged run to mlflow (sqlite:///{db})")
+    print(f"  logged run + {agg['n']} row trace(s) to mlflow")
 
 
 async def main() -> None:
@@ -186,6 +193,7 @@ async def main() -> None:
     args = ap.parse_args()
 
     settings = get_settings()
+    init_tracing(settings, experiment="legal-rag-eval")
     gold = _read_jsonl(Path(args.gold))
     if args.limit:
         gold = gold[: args.limit]
@@ -199,7 +207,7 @@ async def main() -> None:
     async def worker(row):
         async with sem:
             try:
-                return await _score_row(row, settings, args.k, args.retrieval_only)
+                return await _score_row(row, settings, args.k, args.retrieval_only, args.label)
             except Exception as e:  # one bad row shouldn't sink the whole run
                 return {**_row_identity(row), "error": str(e), "recall_at_k": 0.0, "mrr": 0.0}
 
@@ -237,6 +245,9 @@ async def main() -> None:
     hist_row = {**run_id, "n": agg["n"], **agg["overall"]}
     with hist_path.open("a") as f:
         f.write(json.dumps(hist_row, ensure_ascii=False) + "\n")
+
+    # Traces export on a background queue — without this the process can exit first.
+    mlflow.flush_trace_async_logging()
 
     if errors:
         print(f"\n  {len(errors)} row(s) errored, e.g.: {errors[0].get('error')}")

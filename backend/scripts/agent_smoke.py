@@ -32,9 +32,12 @@ sys.path.insert(0, str(_BACKEND_DIR))
 # Force agentic mode for the smoke run unless the user already set it.
 os.environ.setdefault("AGENTIC_MODE", "true")
 
+import mlflow  # noqa: E402
+
 from app.config import get_settings  # noqa: E402
 from app.db import SessionLocal, init_models  # noqa: E402
 from app.services.agent import run_agent, stream_agent  # noqa: E402
+from app.services.tracing import init_tracing  # noqa: E402
 
 
 DEFAULT_QUERIES: list[tuple[str, str]] = [
@@ -112,6 +115,7 @@ async def _main_async(args: argparse.Namespace) -> None:
 
     get_settings.cache_clear()  # type: ignore[attr-defined]
     settings = get_settings()
+    init_tracing(settings)
 
     if settings.llm_backend != "openai":
         print(
@@ -158,6 +162,8 @@ def main() -> None:
     )
     args = parser.parse_args()
     asyncio.run(_main_async(args))
+    # Traces export on a background queue — without this the process can exit first.
+    mlflow.flush_trace_async_logging()
 
 
 if __name__ == "__main__":
