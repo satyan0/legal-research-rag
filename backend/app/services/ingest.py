@@ -2,6 +2,8 @@ import logging
 import time
 import uuid
 
+import mlflow
+from mlflow.entities import SpanType
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -22,6 +24,17 @@ logger = logging.getLogger(__name__)
 
 
 async def ingest_document(session: AsyncSession, storage: BlobStorage, document_id: uuid.UUID, settings: Settings) -> None:
+    """Traced wrapper — one trace per PDF, so embedding spend on ingestion shows up
+    alongside query spend. Failures re-raise, which marks the trace ERROR."""
+    with mlflow.start_span("ingest_document", span_type=SpanType.CHAIN) as span:
+        span.set_inputs({"document_id": str(document_id)})
+        mlflow.update_current_trace(tags={"mode": "ingest"})
+        await _ingest(session, storage, document_id, settings)
+        if doc := await session.get(Document, document_id):
+            span.set_outputs({"filename": doc.filename, "status": doc.status, "pages": doc.page_count})
+
+
+async def _ingest(session: AsyncSession, storage: BlobStorage, document_id: uuid.UUID, settings: Settings) -> None:
     doc = await session.get(Document, document_id)
     if not doc:
         logger.warning("ingest_document called for unknown document_id=%s", document_id)
