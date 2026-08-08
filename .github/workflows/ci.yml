@@ -1,0 +1,53 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: backend/requirements.lock
+      - run: pip install -r requirements.lock
+
+      # app/models.py reads EMBEDDING_DIMENSIONS at import time and app/db.py
+      # builds the engine at module scope, so a config or model error is a boot
+      # failure, not a request failure. create_async_engine is lazy — no DB
+      # needed here. Defaults in config.py cover every setting, so no .env.
+      - name: Import the app
+        run: python -c "import app.main"
+
+      # The self-checks that already ship in the repo. Nothing ran them before.
+      - name: Self-check — citation parsing and quote verification
+        run: python -m app.services.rag
+      - name: Self-check — embedding vector-space identity
+        run: python -m app.services.embeddings
+      - name: Self-check — MLflow span attribute contract
+        run: python -m app.services.tracing
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      # `npm run dev` never typechecks, so api.ts — the whole backend contract —
+      # can drift until a build. This is that build: tsc -b && vite build.
+      - run: npm run build

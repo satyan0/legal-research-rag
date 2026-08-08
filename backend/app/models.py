@@ -33,6 +33,10 @@ class Document(Base):
     page_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     storage_uri: Mapped[str] = mapped_column(String(1024), nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Which vector space this document's chunks live in (see
+    # embeddings.embedding_provenance). NULL for rows ingested before this
+    # column existed; db.init_models refuses to boot on a mismatch.
+    embed_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

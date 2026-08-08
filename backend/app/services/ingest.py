@@ -11,7 +11,7 @@ from sqlalchemy.orm import selectinload
 from app.config import Settings
 from app.models import Chunk, Document, DocumentStatus
 from app.services.chunking import chunk_pages
-from app.services.embeddings import embed_texts
+from app.services.embeddings import embed_texts, embedding_provenance
 from app.services.pdf_extract import extract_pages
 from app.services.section_parser import (
     assign_sections_to_chunks,
@@ -96,6 +96,7 @@ async def _ingest(session: AsyncSession, storage: BlobStorage, document_id: uuid
                 )
             )
 
+        doc.embed_model = embedding_provenance(settings)
         doc.status = DocumentStatus.ready.value
         await session.commit()
         logger.info("[doc=%s] ingestion complete — status=ready, total=%.2fs", document_id, time.perf_counter() - t0)

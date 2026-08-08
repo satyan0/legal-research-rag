@@ -19,6 +19,11 @@ from app.services.storage import get_storage
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/documents", tags=["documents"])
 
+# Uploads are read fully into memory before they touch storage, so this bound is
+# what stands between one request and the container's RSS.
+# ponytail: whole-file read; stream to storage in chunks if PDFs outgrow this.
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+
 
 @router.post("", response_model=DocumentCreateResponse)
 async def upload_document(
@@ -30,9 +35,19 @@ async def upload_document(
         raise HTTPException(status_code=400, detail="Only PDF uploads are supported.")
     settings = get_settings()
     storage = get_storage(settings)
-    data = await file.read()
+    # Read one byte past the limit rather than the whole file: checking the size
+    # after an unbounded read would only report the OOM it was meant to prevent.
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
     if not data:
         raise HTTPException(status_code=400, detail="Empty file.")
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"PDF exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.",
+        )
+    # The .pdf extension is caller-supplied; the header is what pypdf will act on.
+    if not data.startswith(b"%PDF-"):
+        raise HTTPException(status_code=400, detail="File is not a PDF.")
 
     logger.info("upload received: filename='%s', size=%.1f KB", file.filename, len(data) / 1024)
     doc_id, storage_uri = await storage.save_pdf(data, file.filename)
