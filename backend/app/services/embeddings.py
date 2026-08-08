@@ -25,6 +25,23 @@ def _mock_embedding(text: str, dim: int) -> list[float]:
     return [x / norm for x in out]
 
 
+def embedding_provenance(settings: Settings) -> str:
+    """Identity of the vector space `embed_texts` currently produces.
+
+    Vectors made under two different values are not comparable — cosine distance
+    between them is noise. Nothing downstream can detect this on its own: the
+    dimensions can match exactly (mock and text-embedding-3-small both honour
+    EMBEDDING_DIMENSIONS=768), so inserts succeed and retrieval just quietly
+    gets worse. Stored per document; checked at startup in db.init_models.
+    """
+    model = {
+        "mock": "hash",
+        "openai": settings.openai_embedding_model,
+        "vertex": settings.vertex_embedding_model,
+    }.get(settings.embedding_backend, "unknown")
+    return f"{settings.embedding_backend}:{model}:{settings.embedding_dimensions}"
+
+
 async def embed_texts(texts: list[str], settings: Settings) -> list[list[float]]:
     if settings.embedding_backend == "mock":
         logger.debug("embed_texts: mock backend, %d text(s), dim=%d", len(texts), settings.embedding_dimensions)
@@ -87,3 +104,25 @@ async def _vertex_embed(texts: list[str], settings: Settings) -> list[list[float
         logger.debug("embed_texts: vertex batch %d-%d done", i, i + len(batch))
     logger.info("embed_texts: vertex returned %d vector(s) in %.2fs", len(all_vecs), time.perf_counter() - t0)
     return all_vecs
+
+
+# ── Self-check ────────────────────────────────────────────────────────────────
+# Run with: python -m app.services.embeddings
+
+if __name__ == "__main__":
+    _mock = Settings(embedding_backend="mock", embedding_dimensions=768)
+    _oai = Settings(embedding_backend="openai", openai_embedding_model="text-embedding-3-small",
+                    embedding_dimensions=768)
+
+    # The whole point: same dimension, different vector space, must not collide.
+    assert embedding_provenance(_mock) != embedding_provenance(_oai)
+    # Model swap within one backend is also a new vector space.
+    assert embedding_provenance(_oai) != embedding_provenance(
+        Settings(embedding_backend="openai", openai_embedding_model="text-embedding-3-large",
+                 embedding_dimensions=768)
+    )
+    assert embedding_provenance(_mock) == embedding_provenance(_mock)
+
+    assert len(_mock_embedding("x", 768)) == 768
+    assert abs(sum(v * v for v in _mock_embedding("x", 768)) - 1.0) < 1e-9, "must be L2-normalized"
+    print("embeddings self-check OK")
