@@ -3,8 +3,20 @@ dist
 .venv
 __pycache__
 *.pyc
-.env
 data/
+docs/
 *.pdf
 .DS_Store
 *.zip
+
+# Secrets. `.env` alone missed every variant, and .env.example line 12 tells
+# you to create a GCP service-account key — committing one of those to a
+# public repo is not recoverable by deleting the file.
+.env*
+!.env.example
+*-sa.json
+sa.json
+service-account*.json
+*.pem
+*.key
+credentials.json
