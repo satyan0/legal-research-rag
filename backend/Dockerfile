@@ -6,8 +6,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Install the lock, not requirements.txt — the latter is unbounded floors, so
+# the image would drift with every rebuild. Regenerate per requirements.lock.
+COPY requirements.lock .
+RUN pip install --no-cache-dir -r requirements.lock
 
 COPY app ./app
 
